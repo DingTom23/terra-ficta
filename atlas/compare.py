@@ -1,4 +1,4 @@
-"""The six countries compared, all drawn at one scale.
+"""The countries compared, all drawn at one scale.
 
 A book of plates shows each country by itself, at whatever scale fits its
 sheet.  That is the right way to read a country and the wrong way to
@@ -24,6 +24,7 @@ from . import worldmap
 
 _TINT = (0.870, 0.826, 0.720)
 _TINT_ALT = (0.820, 0.800, 0.735)
+TITLE = "Countries at a common scale"
 
 
 def _rgb(c):
@@ -115,8 +116,7 @@ def page(size=(2400, 1700), countries=None):
         return page_img
 
     f = decor.font("antiqua-bold", max(22, int(w * 0.030)))
-    title = "THE SIX COUNTRIES COMPARED"
-    decor.tracked_text(draw, (w / 2, m * 0.82), title, f, _rgb(INK),
+    decor.tracked_text(draw, (w / 2, m * 0.82), TITLE.upper(), f, _rgb(INK),
                        tracking=f.size * 0.16, anchor_center=True)
     fs = decor.font("serif-italic", max(13, int(w * 0.0122)))
     draw.text((w / 2, m * 0.82 + f.size * 1.55),

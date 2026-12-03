@@ -20,7 +20,7 @@ import numpy as np
 
 from .config import WorldSpec
 from .terrain import build_base, add_detail
-from . import climate, coast, hydro, regions
+from . import climate, coast, hydro, regions, rivers
 
 CACHE_DIR = Path(__file__).resolve().parents[1] / "cache"
 
@@ -38,6 +38,7 @@ class World:
     provinces: np.ndarray | None = None
     extra: dict = field(default_factory=dict)
     _crops: dict = field(default_factory=dict, repr=False, compare=False)
+    _river_networks: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @property
     def land(self):
@@ -54,6 +55,11 @@ class World:
     @property
     def biome(self):
         return self.climate.get("biome")
+
+    def river_network(self, min_cells=rivers.DRAW_MIN_CELLS):
+        if min_cells not in self._river_networks:
+            self._river_networks[min_cells] = rivers.build(self, min_cells)
+        return self._river_networks[min_cells]
 
     def cropped(self, frame) -> "World":
         """A view of part of this world, as a world of its own.

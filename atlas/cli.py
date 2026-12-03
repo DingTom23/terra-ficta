@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
+import os
 
 import numpy as np
 import sys
 import time
+from dataclasses import asdict
 from pathlib import Path
+from urllib.parse import quote
 
 from .config import WorldSpec
 from .world import build_world
@@ -26,6 +30,17 @@ COLOPHON = [
     "of it anywhere, and no one has been there.",
     "Composed with Pillow and numpy.  Set in EB Garamond and Gentium Book Plus.",
 ]
+
+# The first mode is the country's reference sheet. The remaining modes
+# share its geographic frame and are drawn only when requested.
+PLATE_MODES = {
+    "physical": ("Terrain", "", ""),
+    "political": ("Provinces", "pol", "Provincial boundaries and seats of government."),
+    "ancient": ("Ancient borders", "anc", "The country's earlier provincial divisions."),
+    "climate": ("Climate", "cli", "Annual rainfall and temperature."),
+    "engraved": ("Engraved", "eng", "Relief drawn with contours and hachures."),
+    "trade": ("Trade routes", "trd", "Relative overland traffic between trading towns and ports."),
+}
 
 
 def latitude_for(seed: int) -> tuple[float, float]:
@@ -49,19 +64,29 @@ def latitude_for(seed: int) -> tuple[float, float]:
 def render_sheet(seed: int, width: int = 1400, height: int = 950, scale: int = 0,
                  title: str | None = None, plate: str | None = None,
                  mode: str = "physical", verbose: bool = True):
+    started = time.perf_counter()
+    world = _world_for_seed(seed, width, height)
+    return _render_world_sheet(world, scale, title, plate, mode, verbose=verbose, started=started)
+
+
+def _world_for_seed(seed, width, height):
     lat_top, lat_bottom = latitude_for(seed)
     spec = WorldSpec(seed=seed, width=width, height=height,
                      lat_top=lat_top, lat_bottom=lat_bottom)
-    t0 = time.time()
-    world = build_world(spec)
-    t1 = time.time()
+    return build_world(spec)
+
+
+def _render_world_sheet(world, scale, title, plate, mode, *,
+                        verbose=True, started=None, paper_cache=None):
+    t1 = time.perf_counter()
+    seed = world.spec.seed
     namer = Namer(seed)
     page, labels, view = compose(world, namer, scale=scale or None, title=title,
-                                 plate=plate, mode=mode)
-    t2 = time.time()
+                                 plate=plate, mode=mode, paper_cache=paper_cache)
     if verbose:
-        print(f"  seed {seed:>5}  terrain {t1 - t0:5.1f}s  ink {t2 - t1:5.1f}s  "
-              f"{page.size[0]}x{page.size[1]}")
+        terrain = f"terrain {t1 - started:5.1f}s" if started is not None else "terrain reused"
+        print(f"  seed {seed:>5}  {terrain}  ink {time.perf_counter() - t1:5.1f}s  "
+              f"{page.width}x{page.height}")
     return view, namer, page, labels
 
 
@@ -98,7 +123,7 @@ def main(argv=None):
                     help="bind the plates into a book PDF at this path")
     ap.add_argument("--pdf", type=str, default=None, help="alias for --book")
     ap.add_argument("--gallery", action="store_true", help="write an index.html gallery")
-    ap.add_argument("--viewer", action="store_true", help="write an interactive viewer.html")
+    ap.add_argument("--viewer", action="store_true", help="write viewer.html, places.json and rivers.json")
     ap.add_argument("--political", action="store_true",
                     help="also draw a political plate for every world")
     ap.add_argument("--ancient", action="store_true",
@@ -107,7 +132,10 @@ def main(argv=None):
                     help="also draw a thematic plate of rainfall and isotherms")
     ap.add_argument("--engraved", action="store_true",
                     help="also draw the country as pure line work, without shading")
+    ap.add_argument("--trade", action="store_true",
+                    help="also draw simulated overland trade routes between towns and ports")
     args = ap.parse_args(argv)
+    target = args.book or args.pdf
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -116,67 +144,40 @@ def main(argv=None):
     sheets = []
     cards = []
     viewer_items = []
-    n_plates = len(seeds) * (1 + int(bool(args.political)) + int(bool(args.ancient))
-                             + int(bool(args.climate)) + int(bool(args.engraved)))
+    river_items = []
+    modes = ["physical", *(mode for mode in PLATE_MODES if mode != "physical" and getattr(args, mode))]
+    n_plates = len(seeds) * len(modes)
     counter = [0]
 
     def next_plate():
         counter[0] += 1
         return f"PLATE {roman(counter[0])}" if n_plates > 1 else None
 
-    for i, seed in enumerate(seeds):
-        pnum = next_plate()
+    for seed in seeds:
         name = _title_for(seed, args.title if len(seeds) == 1 else None)
-        view, namer, page, labels = render_sheet(
-            seed, args.width, args.height, args.scale, name, plate=pnum)
-
-        path = Path(args.out) if (args.out and len(seeds) == 1) else outdir / f"atlas_{seed:04d}.png"
-        page.save(path)
-        print(f"  -> {path}")
-
-        pol_page = None
-        pol_num = None
-        if args.political:
-            pol_num = next_plate()
-            _, _, pol_page, _ = render_sheet(
-                seed, args.width, args.height, args.scale, name,
-                plate=pol_num, mode="political")
-            ppath = outdir / f"atlas_{seed:04d}_political.png"
-            pol_page.save(ppath)
-            print(f"  -> {ppath}")
-
-        anc_page = None
-        anc_num = None
-        if args.ancient:
-            anc_num = next_plate()
-            _, _, anc_page, _ = render_sheet(
-                seed, args.width, args.height, args.scale, name,
-                plate=anc_num, mode="ancient")
-            apath = outdir / f"atlas_{seed:04d}_ancient.png"
-            anc_page.save(apath)
-            print(f"  -> {apath}")
-
-        cli_page = None
-        cli_num = None
-        if args.climate:
-            cli_num = next_plate()
-            _, _, cli_page, _ = render_sheet(
-                seed, args.width, args.height, args.scale, name,
-                plate=cli_num, mode="climate")
-            cpath = outdir / f"atlas_{seed:04d}_climate.png"
-            cli_page.save(cpath)
-            print(f"  -> {cpath}")
-
-        eng_page = None
-        eng_num = None
-        if args.engraved:
-            eng_num = next_plate()
-            _, _, eng_page, _ = render_sheet(
-                seed, args.width, args.height, args.scale, name,
-                plate=eng_num, mode="engraved")
-            epath = outdir / f"atlas_{seed:04d}_engraved.png"
-            eng_page.save(epath)
-            print(f"  -> {epath}")
+        started = time.perf_counter()
+        world = _world_for_seed(seed, args.width, args.height)
+        paper_cache = {} if len(modes) > 1 else None
+        plates = []
+        book_plates = {}
+        for mode in modes:
+            number = next_plate()
+            mode_view, _, image, mode_labels = _render_world_sheet(
+                world, args.scale, name, number, mode, paper_cache=paper_cache,
+                started=started if mode == "physical" else None)
+            suffix = "" if mode == "physical" else f"_{mode}"
+            path = outdir / f"atlas_{seed:04d}{suffix}.png"
+            if mode == "physical":
+                if args.out and len(seeds) == 1:
+                    path = Path(args.out)
+                view, labels, page = mode_view, mode_labels, image
+            image.save(path)
+            print(f"  -> {path}")
+            layer, prefix, description = PLATE_MODES[mode]
+            if target:
+                key = f"{prefix}_" if prefix else ""
+                book_plates.update({f"{key}page": image, f"{key}plate": number})
+            plates.append((path, mode, layer, description, number))
 
         feats = features.measure(view, labels)
         city_page = city.plan(view, feats, name, seed=seed)
@@ -184,32 +185,33 @@ def main(argv=None):
             cpath = outdir / f"atlas_{seed:04d}_city.png"
             city_page.save(cpath)
             print(f"  -> {cpath}")
-        title, subtitle, paras = gazetteer.describe(view, labels, name, feats)
-        ents = gazetteer.entries(view, labels, feats)
-        trip = journey.plan(view, feats)
+        if target or args.gallery or args.viewer:
+            title, subtitle, paras = gazetteer.describe(view, labels, name, feats)
+        ents = gazetteer.entries(view, labels, feats) if target or args.viewer else []
+        trip = journey.plan(view, feats) if target else None
         jr = journey.text(trip, view, feats, name) if trip else None
-        sec_page = section.page(book.PAGE, view, feats, name)
-        sheets.append(dict(seed=seed, plate=pnum, page=page, pol_page=pol_page, pol_plate=pol_num,
-                           anc_page=anc_page, anc_plate=anc_num,
-                           cli_page=cli_page, cli_plate=cli_num,
-                           eng_page=eng_page, eng_plate=eng_num,
-                           city=city_page,
-                           title=title, subtitle=subtitle, paras=paras, labels=labels,
-                           entries=ents, journey=jr, sections=sec_page,
-                           stats=dict(river=int(round(max((r.length_km for r in feats.rivers),
-                                                          default=0))))))
-        cards.append((path, title, subtitle, paras))
-        viewer_items.append({"image": path.name, "title": title,
-                             "subtitle": subtitle, "paras": paras,
-                             "plate": pnum or ""})
-        if pol_page is not None:
-            pcards = (ppath, title + " — political", subtitle,
-                      "The same country drawn for the reader who wants the shape of its "
-                      "provinces rather than the shape of its hills.")
-            cards.append(pcards)
-            viewer_items.append({"image": ppath.name, "title": title,
-                                 "subtitle": subtitle, "paras": [pcards[3]],
-                                 "plate": pol_num or ""})
+        route_map = journey.route_map(view, trip, book.PAGE) if trip else None
+        if target:
+            sec_page = section.page(book.PAGE, view, feats, name)
+            sheets.append(dict(seed=seed, city=city_page, **book_plates,
+                               title=title, subtitle=subtitle, paras=paras, labels=labels,
+                               entries=ents, journey=jr, route_map=route_map, sections=sec_page,
+                               stats=dict(river=int(round(max((r.length_km for r in feats.rivers),
+                                                              default=0))))))
+        if args.gallery:
+            cards.extend((_asset_url(path, outdir), title if mode == "physical" else f"{title} — {layer}",
+                          subtitle, paras if mode == "physical" else [desc])
+                         for path, mode, layer, desc, _ in plates)
+        if args.viewer:
+            layers = [dict(image=_asset_url(path, outdir), mode=mode, name=layer, plate=number or "")
+                      for path, mode, layer, _, number in plates]
+            places = web.place_index(seed, view.height.shape, page.size, page.info["map_box"], labels, ents)
+            viewer_items.append(dict(seed=seed, title=title, subtitle=subtitle, paras=paras,
+                                     layers=layers, places=places))
+            river_items.append(dict(seed=seed, title=title, grid=view.height.shape[::-1],
+                                    km_per_cell=features.cell_km(view),
+                                    named=[asdict(river) for river in feats.rivers],
+                                    reaches=[asdict(reach) for reach in view.river_network().reaches]))
 
     if args.gallery:
         _write_gallery(outdir / "index.html", cards)
@@ -218,9 +220,16 @@ def main(argv=None):
     if args.viewer:
         vp = outdir / "viewer.html"
         vp.write_text(web.viewer_html(viewer_items), encoding="utf-8")
+        index = outdir / "places.json"
+        index.write_text(json.dumps({"version": 1, "countries": viewer_items}, ensure_ascii=False,
+                                    indent=2), encoding="utf-8")
+        river_path = outdir / "rivers.json"
+        river_path.write_text(json.dumps({"version": 1, "countries": river_items}, ensure_ascii=False),
+                              encoding="utf-8")
         print(f"  -> {vp}")
+        print(f"  -> {index}")
+        print(f"  -> {river_path}")
 
-    target = args.book or args.pdf
     if target:
         pages = _assemble_book(sheets, seeds)
         Path(target).parent.mkdir(parents=True, exist_ok=True)
@@ -233,10 +242,9 @@ def main(argv=None):
 
 def _plate_count(sheets) -> int:
     """How many plates the book actually contains, not how many countries."""
-    return sum(1 + (1 if s.get("pol_page") is not None else 0)
-               + (1 if s.get("anc_page") is not None else 0)
-               + (1 if s.get("cli_page") is not None else 0)
-               + (1 if s.get("eng_page") is not None else 0) for s in sheets)
+    prefixes = [prefix for _, prefix, _ in PLATE_MODES.values() if prefix]
+    return sum(1 + sum(sheet.get(f"{prefix}_page") is not None for prefix in prefixes)
+               for sheet in sheets)
 
 
 def _assemble_book(sheets, seeds):
@@ -265,8 +273,9 @@ def _assemble_book(sheets, seeds):
         contents.append(("", "The known world", folio))
         body.append(book.place_plate(worldmap.page((3600, 1950), countries)))
 
+    if len(sheets) > 1:
         folio += 1
-        contents.append(("", "The six countries compared", folio))
+        contents.append(("", compare.TITLE, folio))
         cmp_countries = [dict(c, river=sh.get("stats", {}).get("river", 0))
                          for c, sh in zip(countries, sheets)]
         body.append(compare.stamp_folio(compare.page(size, cmp_countries), folio))
@@ -297,6 +306,11 @@ def _assemble_book(sheets, seeds):
                              sheet["title"] + " \u2014 engraved in pure line", folio))
             body.append(book.place_plate(sheet["eng_page"]))
 
+        if sheet.get("trd_page") is not None:
+            folio += 1
+            contents.append((sheet["trd_plate"] or "", sheet["title"] + " — overland trade", folio))
+            body.append(book.place_plate(sheet["trd_page"]))
+
         cpage = sheet.get("city")
         if cpage is not None:
             folio += 1
@@ -325,8 +339,8 @@ def _assemble_book(sheets, seeds):
         if jr is not None:
             folio += 1
             contents.append(("", sheet["title"] + " \u2014 a journey across it", folio))
-            body.append(gazetteer.text_page(jr[0], jr[1], jr[2], size=size, folio=folio,
-                                            seed=sum(ord(c) for c in jr[0]) % 1000))
+            body.append(gazetteer.text_page(*jr, size=size, folio=folio,
+                                            figure=sheet.get("route_map")))
 
         sec_page = sheet.get("sections")
         if sec_page is not None:
@@ -361,12 +375,19 @@ def _parse_seeds(text: str):
     return seeds
 
 
+def _asset_url(path: Path, parent: Path):
+    try:
+        return quote(Path(os.path.relpath(path.resolve(), parent.resolve())).as_posix())
+    except ValueError:  # Windows files on different drives have no relative path.
+        return path.resolve().as_uri()
+
+
 def _write_gallery(path: Path, cards):
     rows = []
     for img_path, title, subtitle, paras in cards:
         rows.append(f"""
     <figure>
-      <a href="{html.escape(img_path.name)}"><img src="{html.escape(img_path.name)}" alt="{html.escape(title)}"></a>
+      <a href="{html.escape(img_path)}"><img src="{html.escape(img_path)}" alt="{html.escape(title)}"></a>
       <figcaption>
         <h2>{html.escape(title)}</h2>
         <p class="sub">{html.escape(subtitle)}</p>

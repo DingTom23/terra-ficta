@@ -134,7 +134,7 @@ def _unique(items):
     return out
 
 
-def text_page(title, subtitle, paragraphs, size=(1600, 2000), seed=0, folio=None):
+def text_page(title, subtitle, paragraphs, size=(1600, 2000), seed=0, folio=None, *, figure=None):
     """Set a gazetteer page: title, rule, and prose sized to fit the sheet.
 
     The body is set by measurement, not by hope.  A page whose last paragraph
@@ -168,6 +168,9 @@ def text_page(title, subtitle, paragraphs, size=(1600, 2000), seed=0, folio=None
 
     col_w = w - 2 * margin
     top = rule_y + margin * 0.42
+    if figure is not None:
+        page.paste(figure, ((w - figure.width) // 2, round(top)))
+        top += figure.height + margin * 0.20
     bottom = h - margin * 0.62
     avail = bottom - top
 

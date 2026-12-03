@@ -49,8 +49,9 @@ finished plate:
 | **The ancient sheet** | the same ground a century earlier: the borders redrawn from a different partition of the same watersheds, the provinces renamed, the pigments browned and the paper darkened, so the two sheets can be read side by side |
 | **The climate sheet** | a thematic plate: annual rainfall in eight bands, its limits drawn as isohyets, the annual isotherms broken in red over them, and a key that states the numbers |
 | **The line sheet** | the same ground drawn without a hillshade: contours carry the height, hachures run down every slope, and the colour is withdrawn to a wash, so the relief has to be read from the line work rather than from the light |
+| **The trade sheet** | simulated overland trade between cities, markets and ports. Terrain, distance and river crossings affect transport cost, and shared routes build up enough traffic to be printed darker and wider |
 | **The dictionary** | one alphabetical entry per named place, set in two columns, every figure in it measured off the terrain: rank, population, elevation, distance inland, the river it stands on, the range it rises in, the sea it reaches |
-| **The journey** | a route from the seat of government to the town furthest from any other, written up as a road book: where it crosses water, where it climbs, which province it enters, and how far it has come, every figure measured on the way |
+| **The journey** | a route from the seat of government to the most isolated reachable town, mapped alongside the journal. Crossings, climbs, province boundaries and distances are measured along that path |
 | **The sections** | two measured profiles cut through the country — west to east over the highest ground, north to south through the capital — with the vertical exaggeration printed, because a country is a hundred times wider than its mountains are high |
 | **The capital** | a town plan of the seat of government at a scale no other page uses: walls and bastions, a radial street net, a market square, a cathedral, a town hall, a citadel, a bridge and, where the site calls for them, a harbour and its piers. The river, the coast and the hill in the plan are the ones the country sheet and the dictionary describe |
 | **The book** | title page, colophon, contents with dot leaders, numbered plates, a survey, a dictionary, a journey, a page of sections and a plan of the capital per country, an index of names whose folios point at the entries |
@@ -93,9 +94,24 @@ python -m atlas --seed 7 --width 900 --height 600 --scale 2
 | `--width` / `--height` | terrain grid, in cells (default 1400×950) |
 | `--scale` | output pixels per grid cell (default 0, sized to the plate) |
 | `--title` | override the invented country name |
+| `--trade` | add the overland trade sheet to the PNGs, gallery, viewer and book |
 | `--book` / `--pdf` | bind the results into one document |
 | `--gallery` | write `index.html` beside the images |
-| `--viewer` | write `viewer.html`: pan, zoom, read the gazetteer |
+| `--viewer` | write `viewer.html`, `places.json`, and `rivers.json`: switch maps, search the gazetteer, and reuse geography |
+
+Open `viewer.html` beside its PNG sheets. The search includes named places whose
+labels did not fit on the printed map. In `places.json`, `x` and `y` are in cells
+of the cropped terrain grid, and `u` and `v` are the corresponding fractions of
+the full PNG including its margins, measured from the top left.
+`rivers.json` contains the drawn reaches in that same terrain grid. Each reach
+has upstream and downstream IDs, a polyline, its catchment in cells, and an
+outlet type at the end of the drawn channel. Named rivers can link to a reach
+through `reach_id`. A named channel below the drawing threshold can have a
+null `reach_id`, while its dictionary measurements remain available.
+
+Trade is an illustrative model with relative traffic classes, not a forecast
+of commodity volumes. Destinations without a validated land path exchange no
+overland traffic. `--trade` does not generate shipping routes.
 
 ---
 

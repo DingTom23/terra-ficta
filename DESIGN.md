@@ -773,10 +773,12 @@ constantly and found almost none of them.  A river is a channel, not a label: th
 test is now the drainage itself, the heaviest eight parts in a thousand of the land.  The
 label is then used only to *name* the crossing, if one is near enough to have a name.
 
-Every clause in the journal is backed by a station recorded on the way, so the text and the
-sheet cannot disagree: the distances are summed along the road, the heights are read off
-the terrain at each station, the provinces are the partition that is drawn, and the count
-of watercourses is the count of crossings.
+The journey page now draws that independent itinerary above the journal. Both use the
+same path, with the actual towns at its ends. A coarse grid route can cut across a bay,
+so its segments are checked against the original land mask. If a segment crosses water,
+the route is searched again at full resolution within a rectangle around the first route.
+If that search fails, the journal tries the next destination. Distances, elevations and
+province entries in the prose are measured along the path shown on that page.
 
 ## 32. A continent is a spine, not a heap of discs
 

@@ -37,6 +37,7 @@ class River:
     range_name: str = ""
     mouth_sea: str = ""
     flow: str = ""
+    reach_id: str | None = None
 
 
 @dataclass
@@ -262,6 +263,7 @@ def measure(world, labels) -> Features:
     def prov_at(x, y):
         return int(prov_grid[int(y), int(x)]) if prov_grid is not None else -1
 
+    river_reaches = world.river_network().by_cell
     for lb in labels:
         if lb.kind == "river":
             x, y = int(lb.x), int(lb.y)
@@ -271,6 +273,7 @@ def measure(world, labels) -> Features:
                 name=lb.text, x=x, y=y, prov=prov_at(x, y), length_km=length,
                 source=src, mouth=mouth, reaches_sea=sea,
                 drained_km2=float(acc[y * ww + x]) * cell_area,
+                reach_id=river_reaches.get((x, y)),
             ))
 
     site_fields = sites.fields(world)

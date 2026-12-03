@@ -19,6 +19,7 @@ from .noise import fbm
 from .palette import (PAPER, INK, INK_WATER, INK_RIVER,
                       hypsometric, bathymetric)
 from .shade import hillshade, ambient_occlusion
+from .rivers import DRAW_MIN_CELLS
 
 
 def upsample(a, w, h, mode=Image.BICUBIC):
@@ -40,8 +41,7 @@ def _mix(dst, src, alpha):
     return dst * (1.0 - alpha) + src * alpha
 
 
-def paper(size, seed=3, tone=1.0, base_colour=None):
-    """Aged paper: broad mottling, fine grain, and a soft vignette."""
+def _paper_fields(size, seed):
     w, h = size
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
     x = xs / h
@@ -51,14 +51,26 @@ def paper(size, seed=3, tone=1.0, base_colour=None):
     grain = fbm(seed + 7, octaves=3)(x, y, freq=180.0, gain=0.5)
     fibre = fbm(seed + 13, octaves=2)(x * 1.0, y * 6.0, freq=90.0, gain=0.5)
 
-    base = np.array(base_colour or PAPER, dtype=np.float32)
     lum = 1.0 + 0.030 * mottle + 0.018 * grain + 0.010 * fibre
-    rgb = base[None, None, :] * lum[..., None]
 
     # Vignette: the edges of an old sheet are darker.
     cx, cy = w * 0.5, h * 0.5
     r = np.sqrt(((xs - cx) / (w * 0.5)) ** 2 + ((ys - cy) / (h * 0.5)) ** 2)
     vig = 1.0 - 0.10 * np.clip(r - 0.45, 0.0, None) ** 1.6
+    return lum, vig
+
+
+def paper(size, seed=3, tone=1.0, base_colour=None, *, fields_cache=None):
+    """Aged paper. One country's sheets can share grain and keep their own tint."""
+    key = (size, seed)
+    fields = fields_cache.get(key) if fields_cache is not None else None
+    if fields is None:
+        fields = _paper_fields(size, seed)
+        if fields_cache is not None:
+            fields_cache[key] = fields
+    lum, vig = fields
+    base = np.array(base_colour or PAPER, dtype=np.float32)
+    rgb = base[None, None, :] * lum[..., None]
     rgb = rgb * vig[..., None] * tone
     return np.clip(rgb, 0.0, 1.0)
 
@@ -418,50 +430,21 @@ def render_political(world, scale=2, tint=0.55, relief=0.11, tints=None,
     return img, h, land_m
 
 
-def draw_rivers(img, world, scale=2, min_cells=400, colour=INK_RIVER, alpha=0.85):
-    """Rivers as tapered polylines along the D8 receiver graph."""
-    acc = world.accumulation
-    rec = world.drainage["receivers"]
-    hh, ww = acc.shape
-    RH, RW = hh * scale, ww * scale
-
+def draw_rivers(img, world, scale=2, min_cells=DRAW_MIN_CELLS, colour=INK_RIVER, alpha=0.85):
+    """Ink the same reaches and junction geometry that the atlas exports."""
+    network = world.river_network(min_cells)
+    if not network.reaches:
+        return img
+    RH, RW = img.shape[:2]
     mask = Image.new("L", (RW, RH), 0)
     d = ImageDraw.Draw(mask)
-
-    ys, xs = np.where(acc > min_cells)
-    order = np.argsort(-acc[ys, xs])
-    ys, xs = ys[order], xs[order]
-    amax = float(acc.max())
-
-    # A river drawn cell-centre to cell-centre steps in eight directions and
-    # reads as a staircase.  Draw each cell's stretch between the midpoint of
-    # the edge it entered by and the midpoint of the edge it leaves by: the
-    # pieces meet, and the polyline runs through edge midpoints -- which is a
-    # Chaikin corner-cut done once, without building the chains.
-    flat_acc = acc.ravel()
-    idx = np.where(rec >= 0)[0]
-    idx = idx[np.argsort(flat_acc[idx])]
-    parent = np.full(hh * ww, -1, dtype=np.int64)
-    parent[rec[idx]] = idx
-
-    for y, x in zip(ys, xs):
-        i = y * ww + x
-        r = rec[i]
-        if r < 0:
-            continue
-        ry, rx = divmod(int(r), ww)
-        pj = parent[i]
-        if pj >= 0:
-            py, px = divmod(int(pj), ww)
-            ax, ay = (x + px) * 0.5, (y + py) * 0.5
-        else:
-            ax, ay = float(x), float(y)
-        bx, by = (x + rx) * 0.5, (y + ry) * 0.5
-        a = acc[y, x]
-        w = 1.0 + 2.6 * (np.log1p(a / min_cells) / np.log1p(amax / min_cells))
-        w = max(1.0, w * scale * 0.62)
-        d.line([(ax * scale, ay * scale), (bx * scale, by * scale)],
-               fill=255, width=int(round(w)))
+    threshold = max(1, min_cells)
+    amax = float(world.accumulation.max())
+    norm = max(math.log1p(amax / threshold), 1e-6)
+    for reach in network.reaches:
+        coords = [(x * scale, y * scale) for x, y in reach.path]
+        width = 1.0 + 2.6 * math.log1p(reach.catchment_cells / threshold) / norm
+        d.line(coords, fill=255, width=max(1, round(width * scale * 0.62)), joint="curve")
 
     a = np.asarray(mask, dtype=np.float32)[..., None] / 255.0
     return _mix(img, np.array(colour, dtype=np.float32), a * alpha)
@@ -516,10 +499,10 @@ def draw_coastline(img, land_m, scale=2, width=0.42, strength=0.88):
     return _mix(img, np.array(INK, dtype=np.float32), edge * strength)
 
 
-def finish_paper(img, world, scale=2, paper_tone=1.0, base_colour=None):
+def finish_paper(img, world, scale=2, paper_tone=1.0, base_colour=None, *, fields_cache=None):
     """Lay the printed image onto the sheet."""
     base = paper((img.shape[1], img.shape[0]), seed=world.spec.seed + 5,
-                 tone=paper_tone, base_colour=base_colour)
+                 tone=paper_tone, base_colour=base_colour, fields_cache=fields_cache)
     # Texture only modulates luminance; tinting by the paper's hue would wash
     # the blues out of the water and turn the whole sheet to mud.
     tex = base.mean(axis=2) / max(float(base.mean()), 1e-6)

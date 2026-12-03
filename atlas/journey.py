@@ -1,28 +1,32 @@
-"""A journey across a country, taken along the roads that are drawn on it.
+"""A measured journey across a country, with a map of its route.
 
 The survey tells you what a country is made of and the dictionary tells you
 what is in it; neither tells you what it is like to cross.  This module walks
-a route between two towns -- along the least-cost road network that the plate
-already draws -- and records what the road passes: where it crosses a river,
+a least-cost route between two towns and records what the road passes:
+where it crosses a river,
 where it climbs, which province it enters, how far it has come.
 
 Nothing here is invented except the manner of speaking.  Every distance,
-height, river and province in the text is read off the terrain the sheets are
-drawn from, so the journey and the map cannot disagree.
+height, river and province in the text is read off the terrain along the
+same path that is drawn on the journey page.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 
 import numpy as np
+from PIL import Image, ImageDraw
 
-from . import roads
+from . import decor, roads
+from .features import cell_km
+from .palette import INK_SOFT, PAPER
 
 _COMPASS = ("north", "north-east", "east", "south-east",
             "south", "south-west", "west", "north-west")
 
-# A horse and cart, with the horses changed: about a degree and a half a day.
+# The journal assumes a cart travels this many kilometres in a day.
 KM_PER_DAY = 30.0
 
 
@@ -56,6 +60,7 @@ class Journey:
     provinces: list = field(default_factory=list)
     towns_passed: list = field(default_factory=list)
     heading: str = ""
+    path: tuple[tuple[float, float], ...] = ()
 
     @property
     def days(self) -> int:
@@ -78,30 +83,12 @@ def _route(towns, start, end, height, land, factor=3):
     if a is None or b is None:
         return []
     leg = roads._astar(cost, a, b)
-    if not leg or len(leg) < 2:
+    if not leg:
         return []
-    # The search runs on a coarser grid than the terrain.  A cell that is
-    # passable there can still contain water at full resolution, so every
-    # point is pulled onto the nearest land cell before it becomes a station.
-    hh, ww = height.shape
-    out = []
-    for x, y in leg:
-        fx, fy = x * f, y * f
-        if not (0 <= fx < ww and 0 <= fy < hh) or height[fy, fx] <= 0:
-            best = None
-            for r in range(1, 2 * f + 3):
-                for yy in range(fy - r, fy + r + 1):
-                    for xx in range(fx - r, fx + r + 1):
-                        if 0 <= xx < ww and 0 <= yy < hh and height[yy, xx] > 0:
-                            d = (xx - fx) ** 2 + (yy - fy) ** 2
-                            if best is None or d < best[0]:
-                                best = (d, xx, yy)
-                if best is not None:
-                    break
-            if best is not None:
-                fx, fy = best[1], best[2]
-        out.append((fx, fy))
-    return out
+    # Coarse cells can contain sea even when they are passable. Check the
+    # segments at terrain resolution, including the links to the actual towns.
+    points = [towns[start], *((x * f, y * f) for x, y in leg), towns[end]]
+    return roads.land_path(points, height, land, f)
 
 
 def plan(world, feats, factor=3):
@@ -129,14 +116,14 @@ def plan(world, feats, factor=3):
             continue
         candidate = feats.towns[end]
         route = _route(towns, start, end, world.height, world.land, factor)
-        if len(route) >= 4:
+        if len(route) >= 4 and route[0] != route[-1]:
             remote, path = candidate, route
             break
     if remote is None:
         return None
 
     hh, ww = world.height.shape
-    km_x, km_y = _cell_km(world)
+    km_x, km_y = cell_km(world)
     prov = world.provinces
 
     # A channel is judged against the country's own drainage, not against the
@@ -148,10 +135,11 @@ def plan(world, feats, factor=3):
         channel = float(np.percentile(acc[world.land], 99.2))
     last_cross = -1000.0
     prev_heavy = False
-    j = Journey(start=chief.name.title(), end=remote.name.title())
+    j = Journey(start=chief.name.title(), end=remote.name.title(), path=tuple(path))
     total = 0.0
     last = path[0]
     elevs = []
+    distances = []
     seen_provs = set()
     seen_towns = set()
 
@@ -166,6 +154,7 @@ def plan(world, feats, factor=3):
         last = (x, y)
         e = float(world.height[cy, cx])
         elevs.append(e)
+        distances.append(total)
 
         if i == 0:
             j.stations.append(Station(0.0, e, "leave", j.start))
@@ -197,8 +186,13 @@ def plan(world, feats, factor=3):
                 seen_towns.add(t.name)
                 j.stations.append(Station(total, e, "town", name=t.name.title(), prov=p))
 
-    if len(path) > 3:
-        j.heading = _bearing(path[3][0] - path[0][0], path[3][1] - path[0][1])
+    # Measure the first leg's direction over a stretch of road. The first few
+    # samples may just lead from the town centre to the coarse route.
+    first_leg = int(np.searchsorted(distances, min(KM_PER_DAY, total * 0.15)))
+    dx = (path[first_leg][0] - path[0][0]) * km_x
+    dy = (path[first_leg][1] - path[0][1]) * km_y
+    if dx or dy:
+        j.heading = _bearing(dx, dy)
     j.stations.append(Station(total, elevs[-1], "arrive", j.end))
     j.total_km = total
     j.high_m = max(elevs) if elevs else 0.0
@@ -211,15 +205,9 @@ def plan(world, feats, factor=3):
     k = int(np.argmax(elevs)) if elevs else 0
     ends = max(elevs[0], elevs[-1]) if elevs else 0.0
     if elevs and elevs[k] > ends + 180.0:
-        km_at = total * k / max(1, len(elevs) - 1)
-        j.stations.append(Station(km_at, elevs[k], "pass", prov=-1))
+        j.stations.append(Station(distances[k], elevs[k], "pass", prov=-1))
         j.stations.sort(key=lambda s: s.km)
     return j
-
-
-def _cell_km(world):
-    from .features import cell_km
-    return cell_km(world)
 
 
 def _ordinal(n: int) -> str:
@@ -300,6 +288,73 @@ def text(journey: Journey, world, feats, name: str):
             paras.append(" ".join(body[half:]))
     paras.append(close)
     return title, subtitle, paras
+
+
+def route_map(world, trip: Journey, page_size):
+    """Map the measured path at one scale in both directions, north up."""
+    w, h = round(page_size[0] * 0.76), round(page_size[1] * 0.32)
+    figure = Image.new("RGB", (w, h), tuple(int(c * 255) for c in PAPER))
+    draw = ImageDraw.Draw(figure)
+    ink = tuple(int(c * 255) for c in INK_SOFT)
+    route_ink = (145, 61, 44)
+    paper = figure.getpixel((0, 0))
+    footer = max(24, round(w * 0.037))
+    radius = max(5, round(w * 0.012))
+    inset = radius + 2
+    map_w, map_h = w - inset * 2, h - footer - inset * 2
+
+    cells = np.array(trip.path)
+    km_per_cell = np.array(cell_km(world))
+    lo, hi = cells.min(axis=0), cells.max(axis=0)
+    span = (hi - lo) * km_per_cell
+    padding = max(12, span.max() * 0.15)
+    km_per_pixel = max((span[0] + 2 * padding) / map_w,
+                       (span[1] + 2 * padding) / map_h)
+    sheet = np.array(world.height.shape[::-1])
+    extent = np.minimum(sheet, np.array((map_w, map_h)) * km_per_pixel / km_per_cell)
+    origin = np.clip((lo + hi - extent) / 2, -0.5, sheet - extent - 0.5)
+    end = origin + extent
+    rw, rh = np.maximum(1, np.rint(extent * km_per_cell / km_per_pixel)).astype(int)
+    left, top = (w - rw) // 2, (h - footer - rh) // 2
+    window = (*tuple(origin + 0.5), *tuple(end + 0.5))
+    elev = Image.fromarray(world.height.astype(np.float32, copy=False)).transform(
+        (rw, rh), Image.Transform.EXTENT, window, resample=Image.Resampling.BILINEAR)
+    mask = Image.fromarray(world.land.astype(np.uint8) * 255).transform(
+        (rw, rh), Image.Transform.EXTENT, window, resample=Image.Resampling.BILINEAR)
+    ground = np.asarray(elev)
+    coast = np.asarray(mask)[..., None] / 255.0
+    water = (205, 217, 217)
+    land = np.array((230, 224, 205)) - np.clip(ground / 2800, 0, 1)[..., None] * (41, 41, 37)
+    colours = coast * land + (1 - coast) * water
+    figure.paste(Image.fromarray(colours.astype(np.uint8)), (left, top))
+    draw.rectangle((left, top, left + rw - 1, top + rh - 1), outline=ink)
+
+    xy = (cells - origin) * (np.array((rw, rh)) / extent) + (left, top)
+    line = [tuple(p) for p in xy.tolist()]
+    width = max(2, round(w * 0.0035))
+    draw.line(line, fill=paper, width=width + 3, joint="curve")
+    draw.line(line, fill=route_ink, width=width, joint="curve")
+
+    face = decor.font("serif-bold", max(10, round(radius * 1.4)))
+    for (x, y), letter in zip((line[0], line[-1]), "AB"):
+        draw.ellipse((x - radius, y - radius, x + radius, y + radius),
+                     fill=route_ink, outline=paper, width=2)
+        draw.text((x, y), letter, font=face, fill=paper, anchor="mm")
+
+    face = decor.font("serif", max(11, round(w * 0.017)))
+    baseline = h - footer / 2
+    caption_left = min(left, round(w * 0.19))
+    draw.text((caption_left, baseline), f"A  {trip.start}", font=face, fill=ink, anchor="lm")
+    draw.text((w - caption_left, baseline), f"B  {trip.end}", font=face, fill=ink, anchor="rm")
+    across_km = extent[0] * km_per_cell[0]
+    target = across_km * 0.20
+    power = 10 ** math.floor(math.log10(target))
+    distance = max(n * power for n in (1, 2, 5) if n * power <= target)
+    half = rw * distance / across_km / 2
+    draw.text((w / 2, baseline - 3), f"{distance:g} km", font=face, fill=ink, anchor="mm")
+    y = baseline + face.size * 0.57
+    draw.line(((w / 2 - half, y), (w / 2 + half, y)), fill=ink, width=2)
+    return figure
 
 
 def _province_name(index: int, feats) -> str:

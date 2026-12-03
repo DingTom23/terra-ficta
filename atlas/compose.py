@@ -8,7 +8,7 @@ import math
 import numpy as np
 from PIL import Image, ImageDraw
 
-from . import decor, layout, regions, render, roads as roadmod
+from . import decor, layout, regions, render, roads as roadmod, trade
 from .labels import build_labels, avoid
 from .naming import Namer, roman
 from .climate import BIOMES
@@ -171,8 +171,34 @@ def _political_slots():
     ]
 
 
+def _trade_footer(draw, box, margin, ink, scale_width, leagues, flows):
+    x0, _, x1, y1 = box
+    y = y1 + margin * 0.78
+    size = max(8, round(margin * 0.16))
+    face = decor.font("serif", size)
+    cursor = x0
+    heading = "Simulated trade" if any(flows) else "No connected overland trade"
+    draw.text((cursor, y), heading, font=face, fill=ink, anchor="lm")
+    cursor += draw.textlength(heading, font=face) + size * 1.5
+    if any(flows):
+        for _, colour, width, name in trade.BANDS:
+            swatch = tuple(round(channel * 255) for channel in colour)
+            draw.line([(cursor, y), (cursor + size * 1.7, y)], fill=swatch,
+                      width=max(1, round(width * size / 10)))
+            cursor += size * 2.1
+            draw.text((cursor, y), name, font=face, fill=ink, anchor="lm")
+            cursor += draw.textlength(name, font=face) + size * 1.4
+
+    label = f"{leagues} leagues"
+    end = x1 - draw.textlength(label, font=face) - size * 0.6
+    draw.line([(end - scale_width, y), (end, y)], fill=ink, width=1)
+    for x in (end - scale_width, end):
+        draw.line([(x, y - size * 0.23), (x, y + size * 0.23)], fill=ink, width=1)
+    draw.text((x1, y), label, font=face, fill=ink, anchor="rm")
+
+
 def compose(world, namer: Namer, scale=None, margin_frac=0.10, title=None, subtitle=None,
-            plate=None, framing=True, target_px=2600, mode="physical"):
+            plate=None, framing=True, target_px=2600, mode="physical", *, paper_cache=None):
     """Render one world onto a finished sheet.
 
     Returns (page, placed labels, view).  The view is the cropped world the
@@ -242,6 +268,11 @@ def compose(world, namer: Namer, scale=None, margin_frac=0.10, title=None, subti
         img = render.draw_lakes(img, view, scale=s, colour=(0.42, 0.56, 0.64), alpha=0.45)
         img = render.draw_rivers(img, view, scale=s, alpha=0.42)
         img = render.draw_coastline(img, land_m, scale=s, strength=1.0)
+    elif mode == "trade":
+        img, h, land_m = render.render_political(view, scale=s, tint=0.20, relief=0.10)
+        img = render.draw_lakes(img, view, scale=s, alpha=0.35)
+        img = render.draw_rivers(img, view, scale=s, alpha=0.40)
+        img = render.draw_coastline(img, land_m, scale=s)
     else:
         img, h, land_m = render.render_terrain(view, scale=s)
         img = render.draw_hachures(img, view, scale=s)
@@ -271,6 +302,8 @@ def compose(world, namer: Namer, scale=None, margin_frac=0.10, title=None, subti
         slots = _political_slots()
     elif mode == "climate":
         slots = _climate_slots()
+    elif mode == "trade":
+        slots = [slot for slot in _climate_slots() if slot.key in ("cartouche", "compass")]
     elif mode == "engraved":
         slots = _engraved_slots()
     else:
@@ -292,7 +325,7 @@ def compose(world, namer: Namer, scale=None, margin_frac=0.10, title=None, subti
     prov_box = to_page(spots["provinces"]) if "provinces" in spots else None
 
     obstacles = [to_cell(spots[k]) for k in ("cartouche", "elevation", "biome",
-                                             "provinces", "compass", "scale")
+                                             "provinces", "compass", "scale", "rain")
                  if k in spots]
 
     name = title or namer.title(namer.cultures[0])
@@ -307,6 +340,8 @@ def compose(world, namer: Namer, scale=None, margin_frac=0.10, title=None, subti
         # the century; a sheet of isotherms cannot be.  Humboldt drew the first
         # isothermal world map in 1817, so this one is dated after him.
         sub = f"shewing the annual rainfall, with the isotherms, MDCCCXXX{roman(1 + spec.seed % 9)}"
+    elif mode == "trade":
+        sub = "a survey of the overland trade between towns and ports"
     else:
         sub = f"surveyed in the year {roman(1800 + (spec.seed % 99))}"
 
@@ -369,25 +404,38 @@ def compose(world, namer: Namer, scale=None, margin_frac=0.10, title=None, subti
             t.capital = True
             t.w, t.h = (v / s for v in _measure(draw, t.text, bold, t.tracking))
 
-    placed = avoid(labels, ww, hh, obstacles)
-
     # --- roads -----------------------------------------------------------
     # From every town in the country, not from the ones whose names fitted.
     # A road that appears or vanishes because a label was dropped is not a
     # road, it is a rendering artefact -- and the dictionary would inherit it.
-    towns = [(lb.x, lb.y) for lb in labels if lb.kind == "town"]
-    paths = roadmod.build_roads(towns, view.height, land)
-    paths = [roadmod.smooth(p, window=7) for p in paths]
-    img = render.draw_roads(img, paths, scale=s)
+    sett = [lb for lb in labels if lb.kind == "town"]
+    label_candidates = labels
+    if mode == "trade":
+        segments, flows, hubs = trade.plan(view, sett)
+        sett = [lb for i, lb in enumerate(sett) if i in hubs]
+        label_candidates = [lb for lb in labels if lb.kind in ("region", "water")] + sett
+        groups = [[] for _ in trade.BANDS]
+        for edge, flow in zip(segments, flows):
+            if flow:
+                cls = max(i for i, (floor, *_style) in enumerate(trade.BANDS) if flow >= floor)
+                groups[cls].append(edge.path)
+        for paths, (_, colour, width, _name) in zip(groups, trade.BANDS):
+            img = render.draw_roads(img, paths, scale=s, colour=colour, width=width, alpha=0.90)
+    else:
+        towns = [(lb.x, lb.y) for lb in sett]
+        paths = roadmod.build_roads(towns, view.height, land)
+        img = render.draw_roads(img, [roadmod.smooth(p, window=7) for p in paths], scale=s)
 
-    img = render.finish_paper(img, view, scale=s, base_colour=paper_c)
+    placed = avoid(label_candidates, ww, hh, obstacles)
+
+    img = render.finish_paper(img, view, scale=s, base_colour=paper_c, fields_cache=paper_cache)
     page.paste(Image.fromarray((np.clip(img, 0, 1) * 255).astype(np.uint8)), (M, M))
 
     # --- rhumb lines -----------------------------------------------------
     water = Image.new("L", page.size, 0)
     water.paste(Image.fromarray(((view.height <= 0) * 255).astype(np.uint8))
                 .resize((ww * s, hh * s), Image.NEAREST), (M, M))
-    if comp_box:
+    if comp_box and mode != "trade":
         page = decor.draw_rhumbs(
             page, ((comp_box[0] + comp_box[2]) / 2, (comp_box[1] + comp_box[3]) / 2),
             box, water, ink_soft, alpha=0.22, count=16)
@@ -399,7 +447,6 @@ def compose(world, namer: Namer, scale=None, margin_frac=0.10, title=None, subti
     # placement.  A dot is a place, and a place does not stop existing because
     # there was no room to write beside it -- which also means a sheet crowded
     # enough to lose a name still shows the village.
-    sett = [lb for lb in labels if lb.kind == "town"]
     for lb in sett:
         x = M + lb.x * s
         y = M + lb.y * s
@@ -460,10 +507,11 @@ def compose(world, namer: Namer, scale=None, margin_frac=0.10, title=None, subti
     depth = np.maximum(-view.height, 0.0)
     rng = np.random.default_rng(spec.seed * 17 + 5)
     fs = decor.font("antiqua-italic", max(11, int(RW * 0.0050)))
-    for sx, sy, val in _soundings(depth, count=44, rng=rng):
-        px, py = M + sx * s, M + sy * s
-        draw.text((px, py), str(val), font=fs,
-                  fill=tuple(int(c * 255) for c in INK_WATER), anchor="mm")
+    if mode != "trade":
+        for sx, sy, val in _soundings(depth, count=44, rng=rng):
+            px, py = M + sx * s, M + sy * s
+            draw.text((px, py), str(val), font=fs,
+                      fill=tuple(int(c * 255) for c in INK_WATER), anchor="mm")
 
     # --- the rest of the furniture --------------------------------------
     lon_span = (vspec.lat_top - vspec.lat_bottom) * (ww / hh)
@@ -501,8 +549,11 @@ def compose(world, namer: Namer, scale=None, margin_frac=0.10, title=None, subti
     bar_x = scale_box[0] if scale_box else M + RW * 0.05
     bar_y = scale_box[1] if scale_box else M + RH * 0.955
     bar_h = max(7, int(M * 0.10))
-    decor.draw_scale_bar(draw, bar_x, bar_y + bar_h * 1.6, bar_w, ink, paper_rgb,
-                         units=f"leagues ({leagues_shown})", segments=4, height=bar_h)
+    if mode == "trade":
+        _trade_footer(draw, box, M, ink, bar_w, leagues_shown, flows)
+    else:
+        decor.draw_scale_bar(draw, bar_x, bar_y + bar_h * 1.6, bar_w, ink, paper_rgb,
+                             units=f"leagues ({leagues_shown})", segments=4, height=bar_h)
 
     if elev_box:
         entries = []
@@ -548,4 +599,5 @@ def compose(world, namer: Namer, scale=None, margin_frac=0.10, title=None, subti
     # The whole country, not just the names that fitted on this sheet: the
     # caller measures the geography, and geography does not change when a
     # label is dropped or when this plate carries a different set of keys.
+    page.info["map_box"] = box
     return page, labels, view

@@ -479,6 +479,16 @@ def test_the_journey_can_actually_be_walked():
     assert 20.0 <= trip.total_km <= 6000.0, f"{trip.total_km:.0f} km is not a journey"
     assert trip.days == max(2, int(round(trip.total_km / journey.KM_PER_DAY)))
     assert trip.high_m >= 0.0
+    town_cells = {t.name.title(): (t.x, t.y) for t in feats.towns}
+    assert trip.path[0] == town_cells[trip.start]
+    assert trip.path[-1] == town_cells[trip.end]
+    legs_km = np.diff(trip.path, axis=0) * features.cell_km(world)
+    distances = np.r_[0, np.cumsum(np.hypot(legs_km[:, 0], legs_km[:, 1]))]
+    assert np.isclose(trip.total_km, distances[-1])
+    for station in trip.stations:
+        if station.kind == "pass":
+            peak = np.argmax([world.height[round(y), round(x)] for x, y in trip.path])
+            assert np.isclose(station.km, distances[peak])
 
     title, subtitle, paras = journey.text(trip, world, feats, "Nowhere")
     assert trip.start.upper() in title and trip.end.upper() in title
@@ -486,16 +496,19 @@ def test_the_journey_can_actually_be_walked():
 
 
 def test_the_journey_does_not_walk_on_water():
-    """Every station's height is read off the terrain; a route through the sea
-    would show it as a negative height."""
-    from atlas import features, journey
+    """A one-cell inlet looks passable on the coarse grid. Go around it."""
+    from atlas import journey
 
-    world, labels = _world_and_labels()
-    feats = features.measure(world, labels)
-    trip = journey.plan(world, feats)
-    assert trip is not None
-    assert all(st.elev >= 0.0 for st in trip.stations), \
-        "the road crosses water at some station"
+    height = np.full((60, 60), 100.0)
+    height[:41, 27] = -1.0
+    towns = [(9, 18), (48, 18)]
+    route = journey._route(towns, 0, 1, height, height > 0)
+    assert route[0] == towns[0] and route[-1] == towns[1]
+    assert all(y >= 41 for x, y in route if x == 27)
+    assert all(height[round(y), round(x)] > 0 for x, y in route)
+
+    height[:, 27] = -1.0
+    assert not journey._route(towns, 0, 1, height, height > 0)
 
 
 def test_no_two_names_on_a_plate_collide():
